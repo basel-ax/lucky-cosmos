@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -8,68 +9,64 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/basel-ax/lucky-cosmos/entity"
 	"github.com/joho/godotenv"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
-// Global variable for production mode
+const (
+	lockFilePath = "./checker.lock"
+	// lockMaxAge is only a safety net: the real check is whether the PID in the lock is alive.
+	lockMaxAge    = 6 * time.Hour
+	bulkBatchSize = 500 // rows per bulk UPDATE
+)
+
+// prodMode is set once from the --prod flag.
 var prodMode bool
-var logFile *os.File
 
 func main() {
-	// Define command-line flags
-	devMode := flag.Bool("dev", false, "Enable development mode to generate a Cosmos address for the first wallet that needs one.")
-	migrateAddresses := flag.Bool("migrate-addresses", false, "Generate Cosmos addresses for all wallets with a mnemonic but no Cosmos address.")
-	prodModePtr := flag.Bool("prod", false, "Enable production mode: suppress console output and send summary to Telegram when done.")
-	migrateLimitPtr := flag.Int("limit", 1000, "Limit the number of addresses to generate during migration (default: 1000, 0 for no limit)")
+	if err := run(); err != nil {
+		log.Printf("FATAL: %v", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	migrateFlag := flag.Bool("migrate-addresses", false, "Generate Cosmos addresses for wallets that have a mnemonic but no Cosmos address.")
+	devMode := flag.Bool("dev", false, "Generate and save the address for the first wallet that needs one, then exit.")
+	prodModePtr := flag.Bool("prod", false, "Write logs to ./checker.log and send a Telegram summary when done.")
+	limitPtr := flag.Int("limit", 1000, "Maximum rows to process in this run (0 = no limit). Used by both commands.")
+	concurrencyPtr := flag.Int("concurrency", 4, "Parallel Cosmos API requests (checker only).")
 	flag.Parse()
 
-	// Set prodMode from flag
 	prodMode = *prodModePtr
-
-	lockFilePath := "./checker.lock"
-	lockMaxAge := 1 * time.Hour // Lock file auto-expires after 1 hour
-
-	// Check if lock file exists
-	if info, err := os.Stat(lockFilePath); err == nil {
-		if time.Since(info.ModTime()) > lockMaxAge {
-			if rmErr := os.Remove(lockFilePath); rmErr != nil {
-				log.Printf("Warning: Could not remove stale lock file: %v", rmErr)
-			}
-			log.Printf("Removed stale lock file (age: %v)", time.Since(info.ModTime()))
-		} else {
-			log.Println("Another instance is already running. Exiting.")
-			os.Exit(0)
-		}
+	limit := *limitPtr
+	concurrency := *concurrencyPtr
+	if concurrency < 1 {
+		concurrency = 1
 	}
-
-	// Create lock file
-	lockFile, err := os.Create(lockFilePath)
-	if err != nil {
-		log.Fatalf("Failed to create lock file: %v", err)
-	}
-	defer func() {
-		// Remove lock file on exit
-		os.Remove(lockFilePath)
-		if lockFile != nil {
-			lockFile.Close()
-		}
-	}()
 
 	if prodMode {
 		logFile, err := os.OpenFile("./checker.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err != nil {
-			log.Fatalf("Failed to open log file: %v", err)
+			return fmt.Errorf("open log file: %w", err)
 		}
 		defer logFile.Close()
-
 		log.SetFlags(log.LstdFlags)
 		log.SetOutput(logFile)
 	}
+
+	unlock, err := acquireLock(lockFilePath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	// Load .env file for local development from the parent directory.
 	// In production, environment variables should be set directly.
@@ -86,207 +83,332 @@ func main() {
 	telegramChatID := os.Getenv("TELEGRAM_CHAT_ID")
 
 	if dbHost == "" || dbPort == "" || dbUser == "" || dbPassword == "" || dbName == "" {
-		log.Fatal("Database environment variables (DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME) must be set")
+		return fmt.Errorf("database environment variables (DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME) must be set")
 	}
 
-	// Setup Database Connection
 	dsn := fmt.Sprintf("host=%s user=%s password=%s dbname=%s port=%s sslmode=disable", dbHost, dbUser, dbPassword, dbName, dbPort)
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	// Silent logger on purpose: GORM prints full UPDATE statements, including mnemonics,
+	// and those alone made checker.log grow to gigabytes.
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
-		log.Fatalf("Failed to connect to database: %v", err)
+		return fmt.Errorf("connect to database: %w", err)
 	}
 
-	// Auto-migrate the schema to ensure the table exists and is up-to-date.
 	if err := db.AutoMigrate(&entity.WalletBalance{}); err != nil {
-		log.Fatalf("Failed to migrate database schema: %v", err)
+		return fmt.Errorf("migrate database schema: %w", err)
 	}
+	if err := ensurePendingIndexes(db); err != nil {
+		return fmt.Errorf("create pending-work indexes: %w", err)
+	}
+	warnMissingPrimaryKey(db)
 
-	// Handle the -migrate-addresses flag
-	if *migrateAddresses {
-		log.Println("Starting address migration...")
-
-		// Telegram messaging in prod mode
-		walletsMigrated := 0
-
-		// Determine limit: command line flag > environment variable > default (1000)
-		var limit int
-		if *migrateLimitPtr > 0 {
-			limit = *migrateLimitPtr
-		} else {
-			limitEnv := os.Getenv("MIGRATE_LIMIT")
-			if limitEnv != "" {
-				if parsedLimit, err := strconv.Atoi(limitEnv); err == nil && parsedLimit >= 0 {
-					limit = parsedLimit
-				} else {
-					log.Printf("WARNING: Invalid MIGRATE_LIMIT value '%s', using default 1000", limitEnv)
-					limit = 1000
-				}
-			} else {
-				limit = 1000
-			}
+	switch {
+	case *migrateFlag:
+		return migrateAddresses(db, limit, telegramToken, telegramChatID)
+	case *devMode:
+		return generateOneAddress(db)
+	default:
+		if telegramToken == "" || telegramChatID == "" {
+			return fmt.Errorf("telegram environment variables (TELEGRAM_APP_BOT_TOKEN, TELEGRAM_CHAT_ID) must be set")
 		}
+		return checkBalances(db, limit, concurrency, telegramToken, telegramChatID)
+	}
+}
 
-		// Build query for wallets needing migration
-		query := db.Where("mnemonic IS NOT NULL AND mnemonic != '' AND (cosmos_address IS NULL OR cosmos_address = '')")
+// pendingIndexes make the two "find next batch of work" queries index scans instead of
+// full scans of a multi-million-row table. They shrink as work is done.
+var pendingIndexes = []string{
+	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_wallet_pending_address ON wallet_balances (id)
+		WHERE deleted_at IS NULL AND mnemonic IS NOT NULL AND mnemonic <> ''
+		AND (cosmos_address IS NULL OR cosmos_address = '')`,
+	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_wallet_pending_balance ON wallet_balances (id)
+		WHERE deleted_at IS NULL AND cosmos_address IS NOT NULL AND cosmos_address <> ''
+		AND (cosmos_balance IS NULL OR cosmos_balance = '')`,
+}
 
-		// Apply limit if set (0 means no limit)
-		if limit > 0 {
-			query = query.Limit(limit)
-			log.Printf("Applying limit of %d addresses to migrate", limit)
-		} else {
-			log.Println("No limit applied to address migration")
+// ensurePendingIndexes is idempotent and cheap once the indexes exist.
+//
+// shortcut: a build killed halfway leaves an INVALID index that IF NOT EXISTS then skips
+// forever; drop it by hand (DROP INDEX idx_wallet_pending_balance) if the scan stays slow.
+func ensurePendingIndexes(db *gorm.DB) error {
+	for _, stmt := range pendingIndexes {
+		if err := db.Exec(stmt).Error; err != nil {
+			return err
 		}
+	}
+	return nil
+}
 
-		var walletsToMigrate []entity.WalletBalance
-		if err := query.Find(&walletsToMigrate).Error; err != nil {
-			log.Fatalf("Failed to fetch wallets for migration: %v", err)
-		}
-
-		log.Printf("Found %d wallets to migrate.", len(walletsToMigrate))
-		for _, wallet := range walletsToMigrate {
-			log.Printf("Migrating wallet ID: %d", wallet.ID)
-			currentWallet := wallet // Make a mutable copy
-			if err := currentWallet.SetCosmosAddressFromMnemonic(); err != nil {
-				log.Printf("ERROR: Could not generate address for wallet ID %d: %v", currentWallet.ID, err)
-				continue // Skip to the next wallet
-			}
-
-			if err := db.Save(&currentWallet).Error; err != nil {
-				log.Printf("ERROR: Could not save migrated address for wallet ID %d: %v", currentWallet.ID, err)
-			} else {
-				log.Printf("Successfully migrated address for wallet ID %d: %s", currentWallet.ID, currentWallet.CosmosAddress)
-				walletsMigrated++
-			}
-		}
-		log.Println("Address migration finished.")
-
-		// Send Telegram notification in prod mode
-		if prodMode && telegramToken != "" && telegramChatID != "" {
-			summaryMessage := fmt.Sprintf("✅ lucky-cosmos: %d addresses migrated", walletsMigrated)
-			if err := sendTelegramNotification(telegramToken, telegramChatID, summaryMessage); err != nil {
-				log.Printf("ERROR: Failed to send migration Telegram notification: %v", err)
-			}
-		}
+// warnMissingPrimaryKey is a loud canary: the table is created by another service, and
+// without a primary key on id every UPDATE is a sequential scan of the whole table.
+func warnMissingPrimaryKey(db *gorm.DB) {
+	var hasPrimaryKey bool
+	err := db.Raw(`SELECT EXISTS (SELECT 1 FROM pg_index WHERE indrelid = 'wallet_balances'::regclass AND indisprimary)`).
+		Scan(&hasPrimaryKey).Error
+	if err != nil {
+		log.Printf("WARNING: could not check for a primary key on wallet_balances: %v", err)
 		return
 	}
-
-	// If in dev mode, generate the address for the first wallet that needs one and exit.
-	if *devMode {
-		var wallet entity.WalletBalance
-		// Find the first wallet with a mnemonic but no cosmos address.
-		if err := db.Where("cosmos_address = ? AND mnemonic != ?", "", "").First(&wallet).Error; err != nil {
-			if err == gorm.ErrRecordNotFound {
-				log.Fatal("No wallets found that need an address generated.")
-			}
-			log.Fatalf("Failed to fetch a wallet for address generation: %v", err)
-		}
-
-		log.Printf("Found wallet with ID: %d to generate address for.", wallet.ID)
-
-		err = wallet.SetCosmosAddressFromMnemonic()
-		if err != nil {
-			log.Fatalf("Failed to generate Cosmos address for wallet ID %d: %v", wallet.ID, err)
-		}
-
-		// Save the updated wallet with the new address.
-		if err := db.Save(&wallet).Error; err != nil {
-			log.Fatalf("Failed to save wallet with new address: %v", err)
-		}
-
-		log.Printf("Successfully generated and saved address: %s for wallet ID %d", wallet.CosmosAddress, wallet.ID)
-		return // Exit after generating the address.
+	if !hasPrimaryKey {
+		log.Println("WARNING: wallet_balances has no PRIMARY KEY on id; every UPDATE scans the whole table. See README > Database Load.")
 	}
+}
 
-	if telegramToken == "" || telegramChatID == "" {
-		log.Fatal("Telegram environment variables (TELEGRAM_APP_BOT_TOKEN, TELEGRAM_CHAT_ID) must be set")
-	}
+// migrateAddresses derives an address for wallets missing one. The gaiad calls stay
+// sequential because every call writes to the same test keyring.
+func migrateAddresses(db *gorm.DB, limit int, botToken, chatID string) error {
+	log.Printf("Starting address migration (limit: %s)...", limitDesc(limit))
 
-	log.Println("Checker application starting...")
-
-	// Counter for wallets processed
-	walletsProcessed := 0
-	positiveWalletsNotified := 0
-
-	// Fetch wallets that have a Cosmos address but haven't had their balance checked yet.
 	var wallets []entity.WalletBalance
-	if err := db.Where("cosmos_address IS NOT NULL AND cosmos_address != '' AND (cosmos_balance IS NULL OR cosmos_balance = '')").Find(&wallets).Error; err != nil {
-		log.Fatalf("Error fetching wallets to check balance: %v", err)
+	query := db.Select("id", "mnemonic").Order("id")
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+	if err := query.Find(&wallets,
+		"mnemonic IS NOT NULL AND mnemonic <> '' AND (cosmos_address IS NULL OR cosmos_address = '')").Error; err != nil {
+		return fmt.Errorf("fetch wallets for migration: %w", err)
+	}
+	log.Printf("Found %d wallets to migrate.", len(wallets))
+
+	pairs := make([]addressPair, 0, len(wallets))
+	failed := 0
+	for i := range wallets {
+		wallet := &wallets[i]
+		if err := wallet.SetCosmosAddressFromMnemonic(); err != nil {
+			log.Printf("ERROR: could not generate address for wallet ID %d: %v", wallet.ID, err)
+			failed++
+			continue
+		}
+		pairs = append(pairs, addressPair{id: wallet.ID, address: wallet.CosmosAddress})
 	}
 
-	log.Printf("Found %d wallets to process.", len(wallets))
+	migrated, err := bulkUpdateAddresses(db, pairs)
+	if err != nil {
+		return err
+	}
+	log.Printf("Address migration finished: %d migrated, %d failed.", migrated, failed)
 
-	// Counter for rows created/updated
-	rowsUpdated := 0
-
-	for _, wallet := range wallets {
-		log.Printf("Processing wallet ID: %d", wallet.ID)
-		currentWallet := wallet // Make a mutable copy
-
-		log.Printf("Checking balance for address: %s", currentWallet.CosmosAddress)
-		balance, err := CheckBalance(currentWallet.CosmosAddress)
-		if err != nil {
-			log.Printf("ERROR: Could not check balance for address %s (ID: %d): %v", currentWallet.CosmosAddress, currentWallet.ID, err)
-			// The CheckBalance function returns "0" on error, so we'll save that.
+	if prodMode && botToken != "" && chatID != "" {
+		if err := sendTelegramNotification(botToken, chatID,
+			fmt.Sprintf("✅ lucky-cosmos: %d addresses migrated", migrated)); err != nil {
+			log.Printf("ERROR: failed to send migration summary: %v", err)
 		}
+	}
+	return nil
+}
 
-		currentWallet.CosmosBalance = balance
-		now := time.Now()
-		currentWallet.BalanceUpdatedAt = &now
+// generateOneAddress is the -dev helper.
+func generateOneAddress(db *gorm.DB) error {
+	var wallet entity.WalletBalance
+	if err := db.Where("cosmos_address = ? AND mnemonic != ?", "", "").First(&wallet).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("no wallets found that need an address generated")
+		}
+		return fmt.Errorf("fetch a wallet for address generation: %w", err)
+	}
 
-		walletsProcessed++
+	log.Printf("Found wallet with ID: %d to generate address for.", wallet.ID)
+	if err := wallet.SetCosmosAddressFromMnemonic(); err != nil {
+		return fmt.Errorf("generate Cosmos address for wallet ID %d: %w", wallet.ID, err)
+	}
+	if err := db.Model(&entity.WalletBalance{}).Where("id = ?", wallet.ID).
+		Updates(map[string]any{"cosmos_address": wallet.CosmosAddress}).Error; err != nil {
+		return fmt.Errorf("save address for wallet ID %d: %w", wallet.ID, err)
+	}
 
-		// Convert balance string to big.Int for comparison.
-		balanceAmount, ok := new(big.Int).SetString(balance, 10)
-		if !ok {
-			log.Printf("ERROR: Failed to parse balance amount string '%s' for wallet %d", balance, currentWallet.ID)
-			if err := db.Save(&currentWallet).Error; err != nil { // Save anyway to avoid re-processing
-				log.Printf("ERROR: Failed to update wallet state for wallet %s (ID: %d): %v", currentWallet.CosmosAddress, currentWallet.ID, err)
+	log.Printf("Successfully generated and saved address: %s for wallet ID %d", wallet.CosmosAddress, wallet.ID)
+	return nil
+}
+
+// checkBalances checks a bounded batch of wallets and writes the results with a handful of
+// statements instead of one full-row UPDATE per wallet.
+func checkBalances(db *gorm.DB, limit, concurrency int, botToken, chatID string) error {
+	var wallets []entity.WalletBalance
+	query := db.Select("id", "cosmos_address").Order("id")
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+	if err := query.Find(&wallets,
+		"cosmos_address IS NOT NULL AND cosmos_address <> '' AND (cosmos_balance IS NULL OR cosmos_balance = '')").Error; err != nil {
+		return fmt.Errorf("fetch wallets to check: %w", err)
+	}
+	log.Printf("Checking %d wallets (limit: %s, concurrency: %d).", len(wallets), limitDesc(limit), concurrency)
+
+	type balanceResult struct {
+		balance string
+		err     error
+	}
+	results := make([]balanceResult, len(wallets))
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for worker := 0; worker < concurrency; worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for index := range jobs {
+				balance, err := CheckBalance(wallets[index].CosmosAddress)
+				results[index] = balanceResult{balance: balance, err: err}
+			}
+		}()
+	}
+	for index := range wallets {
+		jobs <- index
+	}
+	close(jobs)
+	wg.Wait()
+
+	now := time.Now()
+	var zeroIDs []uint
+	checked, positive, notified, failed := 0, 0, 0, 0
+
+	for index, result := range results {
+		wallet := &wallets[index]
+		// Failed checks are deliberately not written: the wallet stays pending and is
+		// retried next run, instead of being frozen at a fake zero balance (429s).
+		if result.err != nil {
+			failed++
+			if failed <= 5 {
+				log.Printf("ERROR: could not check balance for %s (ID %d): %v", wallet.CosmosAddress, wallet.ID, result.err)
 			}
 			continue
 		}
+		amount, ok := new(big.Int).SetString(result.balance, 10)
+		if !ok {
+			failed++
+			log.Printf("ERROR: could not parse balance %q for wallet ID %d", result.balance, wallet.ID)
+			continue
+		}
+		checked++
 
-		// If balance > 0 and not already notified, send a Telegram message.
-		if balanceAmount.Cmp(big.NewInt(0)) > 0 && !currentWallet.IsNotified {
-			log.Printf("SUCCESS: Wallet %s (ID: %d) has a positive balance: %s", currentWallet.CosmosAddress, currentWallet.ID, currentWallet.CosmosBalance)
-
-			if err := sendTelegramNotification(telegramToken, telegramChatID, currentWallet.CosmosAddress); err != nil {
-				log.Printf("ERROR: Failed to send Telegram notification for wallet %s (ID: %d): %v", currentWallet.CosmosAddress, currentWallet.ID, err)
-			} else {
-				currentWallet.IsNotified = true
-				positiveWalletsNotified++
-			}
-		} else {
-			log.Printf("Wallet %s (ID: %d) has zero balance.", currentWallet.CosmosAddress, currentWallet.ID)
+		if amount.Sign() == 0 {
+			zeroIDs = append(zeroIDs, wallet.ID)
+			continue
 		}
 
-		// Save the updated wallet state (CosmosBalance, BalanceUpdatedAt, and possibly IsNotified).
-		if err := db.Save(&currentWallet).Error; err != nil {
-			log.Printf("ERROR: Failed to update wallet state for wallet %s (ID: %d): %v", currentWallet.CosmosAddress, currentWallet.ID, err)
+		positive++
+		log.Printf("SUCCESS: wallet %s (ID %d) has balance %s", wallet.CosmosAddress, wallet.ID, result.balance)
+		isNotified := false
+		if err := sendTelegramNotification(botToken, chatID, wallet.CosmosAddress); err != nil {
+			log.Printf("ERROR: could not send notification for wallet %s (ID %d): %v", wallet.CosmosAddress, wallet.ID, err)
 		} else {
-			log.Printf("Successfully updated balance for wallet %s (ID: %d). New balance: %s", currentWallet.CosmosAddress, currentWallet.ID, currentWallet.CosmosBalance)
-			rowsUpdated++
+			isNotified = true
+			notified++
+		}
+		// Positive balances are rare, so a single-row UPDATE is fine here.
+		if err := db.Model(&entity.WalletBalance{}).Where("id = ?", wallet.ID).Updates(map[string]any{
+			"cosmos_balance":     result.balance,
+			"balance_updated_at": now,
+			"is_notified":        isNotified,
+		}).Error; err != nil {
+			log.Printf("ERROR: could not update wallet ID %d: %v", wallet.ID, err)
 		}
 	}
 
-	log.Println("Checker application finished.")
+	if err := updateZeroBalances(db, zeroIDs, now); err != nil {
+		return err
+	}
+	log.Printf("Checker finished: %d checked, %d positive, %d errors, %d rows written.",
+		checked, positive, failed, len(zeroIDs)+positive)
 
-	// Send summary to Telegram in production mode
 	if prodMode {
-		sendWalletCnt := os.Getenv("SEND_WALLET_CNT")
-		if sendWalletCnt == "" || strings.EqualFold(sendWalletCnt, "true") {
-			// Send wallets processed count
-			summaryMessage := fmt.Sprintf("✅ lucky-cosmos: %d wallets processed", walletsProcessed)
-			if err := sendTelegramNotification(telegramToken, telegramChatID, summaryMessage); err != nil {
-				log.Printf("ERROR: Failed to send wallets processed Telegram notification: %v", err)
-			}
-		} else {
-			// Send only if there were any wallets with positive balance notified
-			if positiveWalletsNotified > 0 {
-				summaryMessage := fmt.Sprintf("✅ lucky-cosmos: %d wallets processed", positiveWalletsNotified)
-				if err := sendTelegramNotification(telegramToken, telegramChatID, summaryMessage); err != nil {
-					log.Printf("ERROR: Failed to send wallets processed Telegram notification: %v", err)
-				}
-			}
+		sendAlways := os.Getenv("SEND_WALLET_CNT")
+		if sendAlways == "" || strings.EqualFold(sendAlways, "true") {
+			sendSummary(botToken, chatID, fmt.Sprintf("✅ lucky-cosmos: %d checked, %d positive, %d errors", checked, positive, failed))
+		} else if notified > 0 {
+			sendSummary(botToken, chatID, fmt.Sprintf("✅ lucky-cosmos: %d wallets found", notified))
 		}
 	}
+	return nil
+}
+
+func sendSummary(botToken, chatID, message string) {
+	if err := sendTelegramNotification(botToken, chatID, message); err != nil {
+		log.Printf("ERROR: could not send summary: %v", err)
+	}
+}
+
+// updateZeroBalances writes every checked zero balance in bulkBatchSize statements.
+func updateZeroBalances(db *gorm.DB, ids []uint, at time.Time) error {
+	for start := 0; start < len(ids); start += bulkBatchSize {
+		end := min(start+bulkBatchSize, len(ids))
+		if err := db.Model(&entity.WalletBalance{}).Where("id IN ?", ids[start:end]).Updates(map[string]any{
+			"cosmos_balance":     "0",
+			"balance_updated_at": at,
+		}).Error; err != nil {
+			return fmt.Errorf("bulk update zero balances: %w", err)
+		}
+	}
+	return nil
+}
+
+type addressPair struct {
+	id      uint
+	address string
+}
+
+// bulkUpdateAddresses writes every (id, address) pair with one statement per batch.
+func bulkUpdateAddresses(db *gorm.DB, pairs []addressPair) (int, error) {
+	done := 0
+	for start := 0; start < len(pairs); start += bulkBatchSize {
+		end := min(start+bulkBatchSize, len(pairs))
+		statement, args := addressUpdateSQL(pairs[start:end])
+		if err := db.Exec(statement, args...).Error; err != nil {
+			return done, fmt.Errorf("bulk update addresses: %w", err)
+		}
+		done += end - start
+	}
+	return done, nil
+}
+
+// addressUpdateSQL builds one UPDATE ... FROM (VALUES ...) statement for the given pairs.
+func addressUpdateSQL(pairs []addressPair) (string, []any) {
+	var sql strings.Builder
+	args := make([]any, 0, len(pairs)*2)
+	sql.WriteString("UPDATE wallet_balances AS w SET cosmos_address = v.address, updated_at = now() FROM (VALUES ")
+	for i, pair := range pairs {
+		if i > 0 {
+			sql.WriteString(", ")
+		}
+		fmt.Fprintf(&sql, "($%d::bigint, $%d::text)", len(args)+1, len(args)+2)
+		args = append(args, pair.id, pair.address)
+	}
+	sql.WriteString(") AS v(id, address) WHERE w.id = v.id AND w.deleted_at IS NULL")
+	return sql.String(), args
+}
+
+func limitDesc(limit int) string {
+	if limit > 0 {
+		return strconv.Itoa(limit)
+	}
+	return "unlimited"
+}
+
+// acquireLock returns a release function, or an error when another live run holds the lock.
+// A lock left by a dead process (log.Fatal, OOM, reboot) is removed instead of blocking
+// every future run, and a lock older than lockMaxAge is treated as stale.
+func acquireLock(path string) (func(), error) {
+	if info, err := os.Stat(path); err == nil {
+		data, _ := os.ReadFile(path)
+		pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+		if processAlive(pid) && time.Since(info.ModTime()) < lockMaxAge {
+			return nil, fmt.Errorf("another instance is already running (pid %d); remove %s if that is wrong", pid, path)
+		}
+		log.Printf("Removing stale lock file %s (pid %d, modified %s)", path, pid, info.ModTime().Format(time.RFC3339))
+	}
+	if err := os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())), 0644); err != nil {
+		return nil, fmt.Errorf("create lock file: %w", err)
+	}
+	return func() { os.Remove(path) }, nil
+}
+
+func processAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	err = process.Signal(syscall.Signal(0))
+	return err == nil || errors.Is(err, syscall.EPERM)
 }

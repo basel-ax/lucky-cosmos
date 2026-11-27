@@ -2,6 +2,12 @@
 
 This project provides a Go library to generate a Cosmos blockchain wallet address from a 12-word mnemonic phrase. It is designed to be used in applications that need to interact with the Cosmos blockchain for wallet creation and balance checking. The library also includes functionality to store wallet information in a PostgreSQL database using GORM.
 
+> **Notice: the cron jobs were not running (found 2026-11-27)**
+>
+> `crontab -l` had **no active entries** for this project (checked for `swenro11` and `root`, plus `/etc/cron.d`), so **no balance check and no address migration ran after 2026-10-28 14:31**. Before that, the last checker run that completed at all was on 2026-05-18, because of the database problems described in [Database Load](#database-load).
+>
+> Nothing is automatic until the two entries under [Recommended crontab](#recommended-crontab) are installed. After adding them, confirm with `crontab -l | grep lucky-cosmos`, and check that both `checker.log` and `migrate-addresses.log` get new lines every hour. Pending rows keep accumulating while the jobs are off.
+
 ## LuckySix
 This is a part of the project. All results you can get by 3 projects.    
  - [LuckySix](https://github.com/basel-ax/luckysix)
@@ -74,8 +80,8 @@ which gaiad
 If you can't install system-wide, add it to PATH in your cron job:
 
 ```bash
-# Example cron job with PATH to gaiad
-0 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin go run . -migrate-addresses --prod >> migrate-addresses.log 2>&1
+# Example cron job with PATH to gaiad and an explicit batch size
+5 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin go run . -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
 ```
 
 **Note**: Cron jobs have minimal PATH. If `gaiad` is not in `/usr/local/bin`, you must add its location to PATH in the cron job (e.g., `PATH=$PATH:/home/swenro11/go/bin`).  
@@ -85,11 +91,11 @@ If you can't install system-wide, add it to PATH in your cron job:
 This project includes a standalone command-line tool in the `checker` directory that performs the following actions:
 
 1.  Connects to the PostgreSQL database.
-2.  Fetches all `WalletBalance` records.
-3.  For each record, if the `CosmosAddress` is missing, it generates one from the mnemonic and saves it to the database.
-4.  It then checks the wallet's balance using the public Atomscan API.
-5. If the balance is greater than zero and a notification has not been sent yet, it sends a message to a specified Telegram chat with a link to the wallet on Atomscan.
-6. Finally, it marks the wallet as notified in the database to prevent duplicate messages.
+2.  Fetches a bounded batch of `WalletBalance` records that still need work (see `-limit`).
+3.  With `-migrate-addresses`: generates the `CosmosAddress` from the mnemonic for records that have none.
+4.  Otherwise: checks the Cosmos balance of each wallet via the public Cosmos REST API (parallel, see `-concurrency`).
+5.  If the balance is greater than zero and a notification has not been sent yet, it sends a message to the specified Telegram chat with a link to the wallet on Atomscan.
+6.  Writes the results back in bulk, then marks the wallet as notified to prevent duplicate messages.
 
 #### Telegram Topics
 
@@ -110,6 +116,16 @@ go run .
 
 Make sure you have all the required environment variables set before running the command.
 
+### Command-Line Flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `-limit` | `1000` | Maximum rows processed per run. Used by **both** the checker and `-migrate-addresses`. `0` means "no limit" and is not recommended for cron. |
+| `-concurrency` | `4` | Parallel Cosmos API requests (checker only). Raise it only if you stop seeing `429` responses in the log. |
+| `-prod` | `false` | Write logs to `./checker.log` and send a Telegram summary when the run finishes. |
+| `-migrate-addresses` | `false` | Generate addresses for wallets that have a mnemonic but no `cosmos_address`. |
+| `-dev` | `false` | Generate the address for the first pending wallet only, then exit. |
+
 ### Migrating Addresses
 
 If you have existing wallets in your database that have a `Mnemonic` but are missing a `CosmosAddress`, you can use the `-migrate-addresses` flag to generate and save the addresses for them.
@@ -119,45 +135,31 @@ cd checker
 go run . -migrate-addresses
 ```
 
-This command will find all wallets that need an address, generate it, and save it to the database.
+This command finds wallets that need an address, generates it with `gaiad`, and writes all of them back with one bulk `UPDATE` per 500 rows.
 
-You can limit the number of addresses to migrate using the `-limit` flag or the `MIGRATE_LIMIT` environment variable:
+Limit the number of addresses to migrate with `-limit`:
 
 ```bash
-# Limit to 100 addresses using flag
+# Limit to 100 addresses
 cd checker
 go run . -migrate-addresses --limit=100
-
-# Limit to 50 addresses using environment variable
-cd checker
-MIGRATE_LIMIT=50 go run . -migrate-addresses
 ```
 
-If neither is specified, the default limit is 1000 addresses. To disable the limit, set `-limit=0` or `MIGRATE_LIMIT=0`.
+If `-limit` is omitted, the default is 1000 addresses. To disable the limit, use `-limit=0`.
 
-**Performance**: ~1.2 seconds per wallet. Recommended limit: 2000 (~40 min/hour).
+> The old `MIGRATE_LIMIT` environment variable was removed. Use `-limit` for both commands.
+
+**Performance**: ~0.8 seconds per wallet (one `gaiad` call). Recommended limit: 2250 (~30 min/hour).
 
 In production mode, it also sends a Telegram notification with the number of addresses migrated.
 
 #### Cron Job for Address Migration
 
-To run address migration periodically (e.g., every hour), add this to your crontab:
+To run address migration periodically (e.g. every hour), add this to your crontab:
 
 ```bash
-# Recommended: 2250 addresses (~45 minutes, ~1.2 sec/wallet)
+# 2250 addresses (~30 minutes, ~0.8 sec/wallet); starts 10 min before the checker
 5 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin go run . -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
-```
-
-Or if you have a built binary:
-
-```bash
-5 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin go run . -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
-```
-
-You can also use the `MIGRATE_LIMIT` environment variable instead of the `-limit` flag:
-
-```bash
-5 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin MIGRATE_LIMIT=2250 go run . -migrate-addresses --prod >> migrate-addresses.log 2>&1
 ```
 
 #### Checking Pending Rows
@@ -196,7 +198,51 @@ This library is configured using environment variables. You can create a `.env` 
 | `TELEGRAM_APP_BOT_TOKEN` | The token for your Telegram bot, used by the checker command. |
 | `TELEGRAM_CHAT_ID` | The chat ID to send notifications to. |
 | `TELEGRAM_TOPIC_ID` | Optional: The message thread ID for sending notifications to a specific topic in a Telegram supergroup forum. |
-| `MIGRATE_LIMIT` | Optional: Limit the number of addresses to generate during migration (default: 1000, 0 for no limit). |
+| `SEND_WALLET_CNT` | Optional, default `true`: send the Telegram summary after every run. Set to `false` to only get a message when a funded wallet is found. |
+
+Row limits are command-line flags (`-limit`, `-concurrency`), not environment variables.
+
+## Database Load
+
+The checker is designed to touch the database as little as possible. Each run:
+
+1. Reads a bounded batch of pending rows (`-limit`), selecting only `id` and the one column it needs.
+2. Writes all zero balances with **one `UPDATE ... WHERE id IN (...)` per 500 rows**.
+3. Writes migrated addresses with **one `UPDATE ... FROM (VALUES ...)` per 500 rows**.
+
+Earlier versions did a full-row `UPDATE` per wallet (which also rewrote the mnemonic `TEXT` column) and had no limit, so each run loaded 100k+ pending wallets and never finished.
+
+### Required: a primary key on `id`
+
+This is the most important database requirement. `wallet_balances` is created by the other LuckySix services, and on a fresh install it can end up **without a primary key**:
+
+```sql
+-- Returns 0 rows when the primary key is missing.
+SELECT conname FROM pg_constraint WHERE conrelid = 'wallet_balances'::regclass AND contype = 'p';
+```
+
+Without it, every `UPDATE ... WHERE id = ...` degenerates into a sequential scan of the whole table. On a 47M row table that was **90–300 seconds per single row update** and is what stalled the hourly jobs. Repair it once (7 minutes on 47M rows, no write blocking, then a short lock to attach it):
+
+```sql
+CREATE UNIQUE INDEX CONCURRENTLY wallet_balances_pkey_tmp ON wallet_balances (id);
+ALTER TABLE wallet_balances ADD CONSTRAINT wallet_balances_pkey PRIMARY KEY USING INDEX wallet_balances_pkey_tmp;
+```
+
+The checker warns in the log when the primary key is missing, so this cannot regress silently.
+
+### Pending-work indexes
+
+The two "next batch" queries are backed by partial indexes. The checker creates them automatically (`CREATE INDEX CONCURRENTLY IF NOT EXISTS`); they are cheap after the first build and shrink as work is done. You can also build them by hand:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_wallet_pending_address ON wallet_balances (id)
+  WHERE deleted_at IS NULL AND mnemonic IS NOT NULL AND mnemonic <> ''
+  AND (cosmos_address IS NULL OR cosmos_address = '');
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_wallet_pending_balance ON wallet_balances (id)
+  WHERE deleted_at IS NULL AND cosmos_address IS NOT NULL AND cosmos_address <> ''
+  AND (cosmos_balance IS NULL OR cosmos_balance = '');
+```
 
 ## Cron Job Setup
 
@@ -206,34 +252,70 @@ To run the checker command automatically on a schedule, you can set up a cron jo
 
 When running with the `--prod` flag:
 - Console output is suppressed (logs are written to `checker.log` in the checker directory)
-- A summary message is sent to Telegram when the command completes, showing how many rows were processed/updated
-- A lock file (`./checker.lock`) prevents multiple instances from running simultaneously
+- A summary message is sent to Telegram when the command completes, showing how many rows were checked
+- A lock file (`./checker.lock`) prevents the two jobs from running at the same time
 
-**If the checker gets stuck**: remove the lock file with `rm checker.lock` and try again.
+**If the checker gets stuck**: the lock file contains the PID of the running process. A lock whose process is gone is removed automatically, so `rm checker.lock` is only needed if you are sure the process is not running.
 
-**Performance**: ~0.5 seconds per wallet (API call). No limit by default, processes all pending wallets.
+**Performance** (47M row table, i5-class host, database on a spinning USB disk):
 
-### Example Crontab Entry
+| Command | Measured | `-limit=2250` |
+|---|---|---|
+| `-migrate-addresses` | ~0.8 s/wallet (`gaiad` is the cost) | ~30 min |
+| checker, `-concurrency=4` | ~12 wallets/s | ~3 min |
 
-To run the checker every hour at minute 55:
+### Recommended crontab
+
+The two jobs share one lock file, so they must not overlap. Migration takes ~30 min at `-limit=2250`; the balance check is a short batch that always finishes before the migration starts again. Run them once an hour and keep them roughly balanced, so address generation (2250/h) keeps up with balance checking (2000/h).
 
 ```bash
-55 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && go run . --prod >> checker.log 2>&1
+# Address migration: 05:05 -> ~05:35 (2250 wallets, ~0.8 s each)
+5  * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin go run . -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
+
+# Balance checker: 05:55 -> ~06:00 (2000 wallets, 4 workers)
+55 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && go run . --prod --limit=2000 --concurrency=4 >> checker.log 2>&1
 ```
 
-Or if you have a built binary:
+With a built binary (no `go run` compile overhead, and no Go toolchain needed by cron):
 
 ```bash
-55 * * * * /mnt/usb/projects/lucky-cosmos/checker/lucky-cosmos-checker --prod >> checker.log 2>&1
+cd /mnt/usb/projects/lucky-cosmos/checker && go build -o lucky-cosmos-checker .
 ```
 
-To edit your crontab, run:
+```bash
+5  * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin ./lucky-cosmos-checker -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
+55 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && ./lucky-cosmos-checker --prod --limit=2000 --concurrency=4 >> checker.log 2>&1
+```
+
+To edit your crontab and verify the entries are saved:
 
 ```bash
 crontab -e
+crontab -l | grep lucky-cosmos
 ```
 
 ### Monitoring
 
 - Check the log file: `tail -f checker.log`
-- The lock file (`./checker.lock`) prevents concurrent runs - if you see "Another instance is already running" in the logs, remove the lock file with `rm checker.lock`
+- If `Another instance is already running` appears, an earlier run is still busy — that is normal protection, not an error.
+- `ERROR: ... status 429` means the public Cosmos API is rate-limiting you. Those wallets are **not** marked as checked and are retried on the next run. Lower `-concurrency` if it keeps happening.
+
+### Log rotation
+
+Both cron entries append forever, and the old builds wrote a log line (including full SQL with mnemonics) for every wallet. Rotate them:
+
+```bash
+cat > /etc/logrotate.d/lucky-cosmos <<'EOF'
+/mnt/usb/projects/lucky-cosmos/checker/*.log {
+    weekly
+    rotate 2
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+EOF
+```
+
+> **Security note**: logs written by versions before this change contain wallet mnemonics in clear text (GORM's slow-query logger printed the full `UPDATE` statement). Delete or truncate those files, and treat any mnemonic that was in them as exposed.
+

@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
 )
@@ -13,7 +12,12 @@ const (
 	cosmosAPI = "https://rest.cosmos.directory/cosmoshub/cosmos/bank/v1beta1/balances/%s"
 	// atomDenom is the denomination for the native Cosmos Hub coin (micro-atom).
 	atomDenom = "uatom"
+	// apiAttempts is how often a balance is retried before the wallet is left for next run.
+	apiAttempts = 3
 )
+
+// httpClient is shared so connections are reused across concurrent checks.
+var httpClient = &http.Client{Timeout: 15 * time.Second}
 
 // Balance represents a single coin balance in the API response.
 type Balance struct {
@@ -28,58 +32,56 @@ type BalanceResponse struct {
 
 // CheckBalance checks a Cosmos address's balance using a public Cosmos REST API.
 // It returns the balance of 'uatom' as a string. If no 'uatom' balance is found, it returns "0".
+// Errors are retried: a rate-limited or failed request must not be reported as a zero balance.
 func CheckBalance(address string) (string, error) {
 	if address == "" {
 		return "0", fmt.Errorf("address cannot be empty")
 	}
 
-	// Construct the full API URL for the given address.
 	url := fmt.Sprintf(cosmosAPI, address)
-
-	// Create a new HTTP client with a reasonable timeout to avoid hanging indefinitely.
-	client := &http.Client{
-		Timeout: 15 * time.Second,
+	var lastErr error
+	for attempt := 0; attempt < apiAttempts; attempt++ {
+		if attempt > 0 {
+			// 429s are common on the public endpoint; back off instead of hammering it.
+			time.Sleep(time.Duration(attempt) * time.Second)
+		}
+		amount, err := fetchBalance(url)
+		if err == nil {
+			return amount, nil
+		}
+		lastErr = err
 	}
+	return "0", lastErr
+}
 
-	// Perform the GET request to the Cosmos API.
-	resp, err := client.Get(url)
+func fetchBalance(url string) (string, error) {
+	resp, err := httpClient.Get(url)
 	if err != nil {
-		return "0", fmt.Errorf("failed to make HTTP request to Cosmos API: %w", err)
+		return "0", fmt.Errorf("cosmos api request: %w", err)
 	}
 	defer resp.Body.Close()
 
-	// The API should return a 200 OK status code on success.
-	if resp.StatusCode != http.StatusOK {
-		// A 404 might mean the account is new and has no transactions, which is not an error for our case.
-		if resp.StatusCode == http.StatusNotFound {
-			return "0", nil
-		}
-		return "0", fmt.Errorf("received non-200 status code from Cosmos API: %d", resp.StatusCode)
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		// A new account with no transactions has no balances; that is not an error.
+		return "0", nil
+	default:
+		return "0", fmt.Errorf("cosmos api returned status %d", resp.StatusCode)
 	}
 
-	// Read the response body.
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "0", fmt.Errorf("failed to read response body: %w", err)
-	}
-
-	// Unmarshal the JSON response into our BalanceResponse struct.
 	var balanceResp BalanceResponse
-	if err := json.Unmarshal(body, &balanceResp); err != nil {
-		return "0", fmt.Errorf("failed to unmarshal json response from Cosmos API: %w", err)
+	if err := json.NewDecoder(resp.Body).Decode(&balanceResp); err != nil {
+		return "0", fmt.Errorf("decode cosmos api response: %w", err)
 	}
 
-	// Iterate through the balances to find the 'uatom' denomination.
 	for _, balance := range balanceResp.Balances {
 		if balance.Denom == atomDenom {
-			// If the amount is empty, treat it as zero.
 			if balance.Amount == "" {
 				return "0", nil
 			}
 			return balance.Amount, nil
 		}
 	}
-
-	// If no 'uatom' balance was found in the balances array.
 	return "0", nil
 }
