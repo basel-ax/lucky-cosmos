@@ -6,7 +6,9 @@ This project provides a Go library to generate a Cosmos blockchain wallet addres
 >
 > `crontab -l` had **no active entries** for this project (checked for `swenro11` and `root`, plus `/etc/cron.d`), so **no balance check and no address migration ran after 2026-10-28 14:31**. Before that, the last checker run that completed at all was on 2026-05-18, because of the database problems described in [Database Load](#database-load).
 >
-> Nothing is automatic until the two entries under [Recommended crontab](#recommended-crontab) are installed. After adding them, confirm with `crontab -l | grep lucky-cosmos`, and check that both `checker.log` and `migrate-addresses.log` get new lines every hour. Pending rows keep accumulating while the jobs are off.
+> Nothing is automatic until the entries under [Recommended crontab](#recommended-crontab) are installed. After adding them, confirm with `crontab -l | grep lucky-cosmos`, and check that both `checker.log` and `migrate-addresses.log` get new lines every hour. Pending rows keep accumulating while the jobs are off.
+>
+> Separately, ~1.14M rows were stored as `0` while the API was rate-limiting (429), so they must be checked again: see [Re-checking balances](#re-checking-balances-stored-during-api-errors). That cleanup runs as a third, temporary cron entry.
 
 ## LuckySix
 This is a part of the project. All results you can get by 3 projects.    
@@ -122,6 +124,7 @@ Make sure you have all the required environment variables set before running the
 |---|---|---|
 | `-limit` | `1000` | Maximum rows processed per run. Used by **both** the checker and `-migrate-addresses`. `0` means "no limit" and is not recommended for cron. |
 | `-concurrency` | `4` | Parallel Cosmos API requests (checker only). Raise it only if you stop seeing `429` responses in the log. |
+| `-recheck-zero-before` | off | Re-check wallets already stored as `0` before this date (`YYYY-MM-DD`) instead of checking new ones. See [Re-checking balances](#re-checking-balances-stored-during-api-errors). |
 | `-prod` | `false` | Write logs to `./checker.log` and send a Telegram summary when the run finishes. |
 | `-migrate-addresses` | `false` | Generate addresses for wallets that have a mnemonic but no `cosmos_address`. |
 | `-dev` | `false` | Generate the address for the first pending wallet only, then exit. |
@@ -183,6 +186,34 @@ WHERE deleted_at IS NULL
   AND cosmos_address != '' 
   AND (cosmos_balance IS NULL OR cosmos_balance = '');
 ```
+
+### Re-checking balances stored during API errors
+
+Versions before 2026-11-27 stored `429 Too Many Requests` responses as a balance of `0`. Those rows are indistinguishable from wallets that genuinely have no balance, so **they can only be fixed by checking them again**. On this database that is about **1.14M rows** — the whole checked set, since 429s were frequent during the period that was affected.
+
+A re-check is a normal balance check, only the batch is taken from the rows that already hold `0`:
+
+```bash
+cd checker
+./lucky-cosmos-checker -recheck-zero-before=2026-11-27 --limit=5000 --prod
+```
+
+Pass the day the fixed version started (`2026-11-27` here), **not a future date**: every re-check bumps `balance_updated_at`, and that is what moves a row out of the queue. A cutoff in the future would keep re-checking the same rows, so the program refuses it.
+
+Track what is left (index-backed, instant):
+
+```sql
+SELECT COUNT(*) FROM wallet_balances
+WHERE cosmos_balance = '0' AND balance_updated_at < '2026-11-27';
+```
+
+The queue is drained oldest-first, so it cannot stall on one bad batch. When the count reaches `0` the cleanup is done: remove the cron entry and drop the helper index.
+
+```sql
+DROP INDEX CONCURRENTLY IF EXISTS idx_wallet_recheck_zero;
+```
+
+At the measured ~12 wallets/s, 1.14M rows is ~26 hours of API time; with the hourly slot below (`-limit=5000`) it takes about 10 days.
 
 ## Configuration
 
@@ -253,27 +284,30 @@ To run the checker command automatically on a schedule, you can set up a cron jo
 When running with the `--prod` flag:
 - Console output is suppressed (logs are written to `checker.log` in the checker directory)
 - A summary message is sent to Telegram when the command completes, showing how many rows were checked
-- A lock file (`./checker.lock`) prevents the two jobs from running at the same time
+- A lock file (`./checker.lock`) prevents the scheduled jobs from running at the same time
 
 **If the checker gets stuck**: the lock file contains the PID of the running process. A lock whose process is gone is removed automatically, so `rm checker.lock` is only needed if you are sure the process is not running.
 
-**Performance** (47M row table, i5-class host, database on a spinning USB disk):
+**Performance** (47M row table, database on a spinning USB disk):
 
-| Command | Measured | `-limit=2250` |
+| Command | Measured | At the cron limit |
 |---|---|---|
-| `-migrate-addresses` | ~0.8 s/wallet (`gaiad` is the cost) | ~30 min |
-| checker, `-concurrency=4` | ~12 wallets/s | ~3 min |
+| `-migrate-addresses` | ~0.8 s/wallet (`gaiad` is the cost) | `-limit=2250`: ~30 min |
+| checker, `-concurrency=4` | ~12 wallets/s | `-limit=5000`: ~7 min |
 
 ### Recommended crontab
 
-The two jobs share one lock file, so they must not overlap. Migration takes ~30 min at `-limit=2250`; the balance check is a short batch that always finishes before the migration starts again. Run them once an hour and keep them roughly balanced, so address generation (2250/h) keeps up with balance checking (2000/h).
+The three jobs share one lock file, so they must not overlap. Migration takes ~30 min at `-limit=2250`; the other two are short batches. Measured throughput after the database fix is ~0.8 s/wallet for migration and ~12 wallets/s for checks, so this schedule uses ~45 of the 60 minutes.
 
 ```bash
 # Address migration: 05:05 -> ~05:35 (2250 wallets, ~0.8 s each)
 5  * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin go run . -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
 
-# Balance checker: 05:55 -> ~06:00 (2000 wallets, 4 workers)
-55 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && go run . --prod --limit=2000 --concurrency=4 >> checker.log 2>&1
+# One-off cleanup of the 429 "zero" rows: 05:40 -> ~05:47 (remove when the count reaches 0)
+40 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && go run . --prod --recheck-zero-before=2026-11-27 --limit=5000 >> checker.log 2>&1
+
+# Balance checker, new wallets: 05:50 -> ~05:57 (5000 wallets, 4 workers)
+50 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && go run . --prod --limit=5000 --concurrency=4 >> checker.log 2>&1
 ```
 
 With a built binary (no `go run` compile overhead, and no Go toolchain needed by cron):
@@ -284,8 +318,11 @@ cd /mnt/usb/projects/lucky-cosmos/checker && go build -o lucky-cosmos-checker .
 
 ```bash
 5  * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin ./lucky-cosmos-checker -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
-55 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && ./lucky-cosmos-checker --prod --limit=2000 --concurrency=4 >> checker.log 2>&1
+40 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && ./lucky-cosmos-checker --prod --recheck-zero-before=2026-11-27 --limit=5000 >> checker.log 2>&1
+50 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && ./lucky-cosmos-checker --prod --limit=5000 --concurrency=4 >> checker.log 2>&1
 ```
+
+If a run overruns into the next slot, the next job exits with `Another instance is already running` and the hour is lost — lower `-limit` before raising `-concurrency`.
 
 To edit your crontab and verify the entries are saved:
 
@@ -299,6 +336,7 @@ crontab -l | grep lucky-cosmos
 - Check the log file: `tail -f checker.log`
 - If `Another instance is already running` appears, an earlier run is still busy — that is normal protection, not an error.
 - `ERROR: ... status 429` means the public Cosmos API is rate-limiting you. Those wallets are **not** marked as checked and are retried on the next run. Lower `-concurrency` if it keeps happening.
+- While the 429 cleanup runs, its progress is the row count in [Re-checking balances](#re-checking-balances-stored-during-api-errors); each run logs `Re-checking N wallets ...`.
 
 ### Log rotation
 

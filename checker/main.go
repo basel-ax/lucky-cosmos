@@ -43,6 +43,8 @@ func run() error {
 	prodModePtr := flag.Bool("prod", false, "Write logs to ./checker.log and send a Telegram summary when done.")
 	limitPtr := flag.Int("limit", 1000, "Maximum rows to process in this run (0 = no limit). Used by both commands.")
 	concurrencyPtr := flag.Int("concurrency", 4, "Parallel Cosmos API requests (checker only).")
+	recheckPtr := flag.String("recheck-zero-before", "",
+		"Re-check wallets stored as zero before this date (YYYY-MM-DD) instead of checking new ones. For the 429 damage cleanup.")
 	flag.Parse()
 
 	prodMode = *prodModePtr
@@ -50,6 +52,20 @@ func run() error {
 	concurrency := *concurrencyPtr
 	if concurrency < 1 {
 		concurrency = 1
+	}
+
+	recheckBefore := time.Time{}
+	if *recheckPtr != "" {
+		parsed, err := time.ParseInLocation("2006-01-02", *recheckPtr, time.Local)
+		if err != nil {
+			return fmt.Errorf("invalid -recheck-zero-before %q, want YYYY-MM-DD: %w", *recheckPtr, err)
+		}
+		if parsed.After(time.Now()) {
+			// Re-checked rows get a fresh balance_updated_at, which must end up past the
+			// cutoff or they would stay in the queue forever.
+			return fmt.Errorf("-recheck-zero-before %s is in the future; use the day the fixed version started", *recheckPtr)
+		}
+		recheckBefore = parsed
 	}
 
 	if prodMode {
@@ -97,7 +113,7 @@ func run() error {
 	if err := db.AutoMigrate(&entity.WalletBalance{}); err != nil {
 		return fmt.Errorf("migrate database schema: %w", err)
 	}
-	if err := ensurePendingIndexes(db); err != nil {
+	if err := ensureIndexes(db, pendingIndexes); err != nil {
 		return fmt.Errorf("create pending-work indexes: %w", err)
 	}
 	warnMissingPrimaryKey(db)
@@ -111,7 +127,7 @@ func run() error {
 		if telegramToken == "" || telegramChatID == "" {
 			return fmt.Errorf("telegram environment variables (TELEGRAM_APP_BOT_TOKEN, TELEGRAM_CHAT_ID) must be set")
 		}
-		return checkBalances(db, limit, concurrency, telegramToken, telegramChatID)
+		return checkBalances(db, limit, concurrency, recheckBefore, telegramToken, telegramChatID)
 	}
 }
 
@@ -126,12 +142,19 @@ var pendingIndexes = []string{
 		AND (cosmos_balance IS NULL OR cosmos_balance = '')`,
 }
 
-// ensurePendingIndexes is idempotent and cheap once the indexes exist.
+// recheckIndexes back the -recheck-zero-before cleanup. Kept out of the normal path so the
+// index can be dropped once the cleanup is done (README > Re-checking balances).
+var recheckIndexes = []string{
+	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_wallet_recheck_zero ON wallet_balances (balance_updated_at)
+		WHERE cosmos_balance = '0'`,
+}
+
+// ensureIndexes is idempotent and cheap once the indexes exist.
 //
 // shortcut: a build killed halfway leaves an INVALID index that IF NOT EXISTS then skips
 // forever; drop it by hand (DROP INDEX idx_wallet_pending_balance) if the scan stays slow.
-func ensurePendingIndexes(db *gorm.DB) error {
-	for _, stmt := range pendingIndexes {
+func ensureIndexes(db *gorm.DB, statements []string) error {
+	for _, stmt := range statements {
 		if err := db.Exec(stmt).Error; err != nil {
 			return err
 		}
@@ -222,17 +245,41 @@ func generateOneAddress(db *gorm.DB) error {
 
 // checkBalances checks a bounded batch of wallets and writes the results with a handful of
 // statements instead of one full-row UPDATE per wallet.
-func checkBalances(db *gorm.DB, limit, concurrency int, botToken, chatID string) error {
+//
+// With recheckBefore set it re-checks wallets that are already stored as zero before that
+// date, instead of new ones. Those were written by versions that saved 429 responses as a
+// zero balance, so they need a second look. Every write bumps balance_updated_at, which
+// moves the row past the cutoff, so the queue drains and the flag can then be dropped.
+func checkBalances(db *gorm.DB, limit, concurrency int, recheckBefore time.Time, botToken, chatID string) error {
+	if !recheckBefore.IsZero() {
+		if err := ensureIndexes(db, recheckIndexes); err != nil {
+			return fmt.Errorf("create recheck index: %w", err)
+		}
+	}
+
 	var wallets []entity.WalletBalance
-	query := db.Select("id", "cosmos_address").Order("id")
+	where := "cosmos_address IS NOT NULL AND cosmos_address <> '' AND (cosmos_balance IS NULL OR cosmos_balance = '')"
+	order := "id"
+	var args []any
+	if !recheckBefore.IsZero() {
+		where = "cosmos_balance = '0' AND balance_updated_at < ?"
+		order = "balance_updated_at"
+		args = append(args, recheckBefore)
+	}
+
+	query := db.Select("id", "cosmos_address").Order(order).Where(where, args...)
 	if limit > 0 {
 		query = query.Limit(limit)
 	}
-	if err := query.Find(&wallets,
-		"cosmos_address IS NOT NULL AND cosmos_address <> '' AND (cosmos_balance IS NULL OR cosmos_balance = '')").Error; err != nil {
+	if err := query.Find(&wallets).Error; err != nil {
 		return fmt.Errorf("fetch wallets to check: %w", err)
 	}
-	log.Printf("Checking %d wallets (limit: %s, concurrency: %d).", len(wallets), limitDesc(limit), concurrency)
+	if recheckBefore.IsZero() {
+		log.Printf("Checking %d wallets (limit: %s, concurrency: %d).", len(wallets), limitDesc(limit), concurrency)
+	} else {
+		log.Printf("Re-checking %d wallets stored as zero before %s (limit: %s, concurrency: %d).",
+			len(wallets), recheckBefore.Format("2006-01-02"), limitDesc(limit), concurrency)
+	}
 
 	type balanceResult struct {
 		balance string
