@@ -83,7 +83,7 @@ If you can't install system-wide, add it to PATH in your cron job:
 
 ```bash
 # Example cron job with PATH to gaiad and an explicit batch size
-5 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin go run . -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
+5 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin ./lucky-cosmos-checker -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
 ```
 
 **Note**: Cron jobs have minimal PATH. If `gaiad` is not in `/usr/local/bin`, you must add its location to PATH in the cron job (e.g., `PATH=$PATH:/home/swenro11/go/bin`).  
@@ -162,7 +162,7 @@ To run address migration periodically (e.g. every hour), add this to your cronta
 
 ```bash
 # 2250 addresses (~30 minutes, ~0.8 sec/wallet); starts 10 min before the checker
-5 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin go run . -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
+5 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin ./lucky-cosmos-checker -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
 ```
 
 #### Checking Pending Rows
@@ -299,26 +299,23 @@ When running with the `--prod` flag:
 
 The three jobs share one lock file, so they must not overlap. Migration takes ~30 min at `-limit=2250`; the other two are short batches. Measured throughput after the database fix is ~0.8 s/wallet for migration and ~12 wallets/s for checks, so this schedule uses ~45 of the 60 minutes.
 
-```bash
-# Address migration: 05:05 -> ~05:35 (2250 wallets, ~0.8 s each)
-5  * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin go run . -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
-
-# One-off cleanup of the 429 "zero" rows: 05:40 -> ~05:47 (remove when the count reaches 0)
-40 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && go run . --prod --recheck-zero-before=2026-11-27 --limit=5000 >> checker.log 2>&1
-
-# Balance checker, new wallets: 05:50 -> ~05:57 (5000 wallets, 4 workers)
-50 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && go run . --prod --limit=5000 --concurrency=4 >> checker.log 2>&1
-```
-
-With a built binary (no `go run` compile overhead, and no Go toolchain needed by cron):
+Build the binary **once** (do not pass `--prod` to `go build`):
 
 ```bash
 cd /mnt/usb/projects/lucky-cosmos/checker && go build -o lucky-cosmos-checker .
 ```
 
+Crontab:
+
 ```bash
+# Address migration: 05:05 -> ~05:35 (2250 wallets, ~0.8 s each)
 5  * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin ./lucky-cosmos-checker -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
+
+# One-off cleanup of the 429 "zero" rows: 05:40 -> ~05:47 (remove when the count reaches 0)
 40 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && ./lucky-cosmos-checker --prod --recheck-zero-before=2026-11-27 --limit=5000 >> checker.log 2>&1
+
+# Balance checker, new wallets: 05:50 -> ~05:57 (5000 wallets, 4 workers)
+# Checks balances and sends Telegram alerts for funded wallets + a run summary
 50 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && ./lucky-cosmos-checker --prod --limit=5000 --concurrency=4 >> checker.log 2>&1
 ```
 
