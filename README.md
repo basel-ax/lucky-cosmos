@@ -154,7 +154,7 @@ If `-limit` is omitted, the default is 1000 addresses. To disable the limit, use
 
 **Performance**: ~0.8 seconds per wallet (one `gaiad` call). Recommended limit: 2250 (~30 min/hour).
 
-In production mode, it also sends a Telegram notification with the number of addresses migrated.
+In production mode, it also sends a Telegram notification with the number of addresses migrated (disable with `SEND_WALLET_CNT=false`, or use the daily `stats` command instead).
 
 #### Cron Job for Address Migration
 
@@ -229,7 +229,7 @@ This library is configured using environment variables. You can create a `.env` 
 | `TELEGRAM_APP_BOT_TOKEN` | The token for your Telegram bot, used by the checker command. |
 | `TELEGRAM_CHAT_ID` | The chat ID to send notifications to. |
 | `TELEGRAM_TOPIC_ID` | Optional: The message thread ID for sending notifications to a specific topic in a Telegram supergroup forum. |
-| `SEND_WALLET_CNT` | Optional, default `true`: send the Telegram summary after every run. Set to `false` to only get a message when a funded wallet is found. |
+| `SEND_WALLET_CNT` | Optional, default `true`: send the Telegram summary after every migration/checker run. Set to `false` to only get funded-wallet alerts, and use the daily `stats` command for one summary message per day. |
 
 Row limits are command-line flags (`-limit`, `-concurrency`), not environment variables.
 
@@ -283,7 +283,7 @@ To run the checker command automatically on a schedule, you can set up a cron jo
 
 When running with the `--prod` flag:
 - Console output is suppressed (logs are written to `checker.log` in the checker directory)
-- A summary message is sent to Telegram when the command completes, showing how many rows were checked
+- A summary message is sent to Telegram when the command completes, showing how many rows were checked (disable with `SEND_WALLET_CNT=false`; see the daily `stats` command below)
 - A lock file (`./checker.lock`) prevents the scheduled jobs from running at the same time
 
 **If the checker gets stuck**: the lock file contains the PID of the running process. A lock whose process is gone is removed automatically, so `rm checker.lock` is only needed if you are sure the process is not running.
@@ -297,7 +297,7 @@ When running with the `--prod` flag:
 
 ### Recommended crontab
 
-The three jobs share one lock file, so they must not overlap. Migration takes ~30 min at `-limit=2250`; the other two are short batches. Measured throughput after the database fix is ~0.8 s/wallet for migration and ~12 wallets/s for checks, so this schedule uses ~45 of the 60 minutes.
+The three scheduled jobs share one lock file, so they must not overlap. Migration takes ~30 min at `-limit=2250`; the other two are short batches. Measured throughput after the database fix is ~0.8 s/wallet for migration and ~12 wallets/s for checks, so this schedule uses ~45 of the 60 minutes. `SEND_WALLET_CNT=false` suppresses the per-run summaries; the separate daily `stats` job sends one cumulative message per day instead (it does not take the checker lock).
 
 Build the binary **once** (do not pass `--prod` to `go build`):
 
@@ -309,15 +309,20 @@ Crontab:
 
 ```bash
 # Address migration: 05:05 -> ~05:35 (2250 wallets, ~0.8 s each)
-5  * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin ./lucky-cosmos-checker -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
+5  * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin SEND_WALLET_CNT=false ./lucky-cosmos-checker -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
 
 # One-off cleanup of the 429 "zero" rows: 05:40 -> ~05:47 (remove when the count reaches 0)
-40 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && ./lucky-cosmos-checker --prod --recheck-zero-before=2026-11-27 --limit=5000 >> checker.log 2>&1
+40 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && SEND_WALLET_CNT=false ./lucky-cosmos-checker --prod --recheck-zero-before=2026-11-27 --limit=5000 >> checker.log 2>&1
 
 # Balance checker, new wallets: 05:50 -> ~05:57 (5000 wallets, 4 workers)
-# Checks balances and sends Telegram alerts for funded wallets + a run summary
-50 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && ./lucky-cosmos-checker --prod --limit=5000 --concurrency=4 >> checker.log 2>&1
+# Checks balances and sends Telegram alerts for funded wallets; per-run summary disabled
+50 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && SEND_WALLET_CNT=false ./lucky-cosmos-checker --prod --limit=5000 --concurrency=4 >> checker.log 2>&1
+
+# Daily summary (1 Telegram message per day)
+0 2 * * * cd /mnt/usb/projects/lucky-cosmos/checker && ./lucky-cosmos-checker stats >> stats.log 2>&1
 ```
+
+The daily `stats` command (`./lucky-cosmos-checker stats`) sends one cumulative Telegram summary: total wallets, with Cosmos address, checked, and with Cosmos balance > 0. It does not pass `--prod` or take the lock.
 
 If a run overruns into the next slot, the next job exits with `Another instance is already running` and the hour is lost — lower `-limit` before raising `-concurrency`.
 

@@ -31,8 +31,8 @@ func sendTelegramNotification(botToken, chatIDStr, messageText string) error {
 
 	log.Printf("Authorized on account %s", bot.Self.UserName)
 
-	// Check if the message is a custom summary message (starts with ✅)
-	if strings.HasPrefix(messageText, "✅") {
+	// Check if the message is a custom summary message (starts with ✅ or 📊)
+	if strings.HasPrefix(messageText, "✅") || strings.HasPrefix(messageText, "📊") {
 		// Custom summary message - don't add the Atomscan link
 		// messageText already contains the full message
 	} else {

@@ -31,6 +31,13 @@ const (
 var prodMode bool
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "stats" {
+		if err := runStats(); err != nil {
+			log.Printf("FATAL: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(); err != nil {
 		log.Printf("FATAL: %v", err)
 		os.Exit(1)
@@ -211,7 +218,7 @@ func migrateAddresses(db *gorm.DB, limit int, botToken, chatID string) error {
 	}
 	log.Printf("Address migration finished: %d migrated, %d failed.", migrated, failed)
 
-	if prodMode && botToken != "" && chatID != "" {
+	if prodMode && sendSummaryEnabled() && botToken != "" && chatID != "" {
 		if err := sendTelegramNotification(botToken, chatID,
 			fmt.Sprintf("✅ lucky-cosmos: %d addresses migrated", migrated)); err != nil {
 			log.Printf("ERROR: failed to send migration summary: %v", err)
@@ -358,14 +365,20 @@ func checkBalances(db *gorm.DB, limit, concurrency int, recheckBefore time.Time,
 		checked, positive, failed, len(zeroIDs)+positive)
 
 	if prodMode {
-		sendAlways := os.Getenv("SEND_WALLET_CNT")
-		if sendAlways == "" || strings.EqualFold(sendAlways, "true") {
+		if sendSummaryEnabled() {
 			sendSummary(botToken, chatID, fmt.Sprintf("✅ lucky-cosmos: %d checked, %d positive, %d errors", checked, positive, failed))
 		} else if notified > 0 {
 			sendSummary(botToken, chatID, fmt.Sprintf("✅ lucky-cosmos: %d wallets found", notified))
 		}
 	}
 	return nil
+}
+
+// sendSummaryEnabled is false when SEND_WALLET_CNT=false; per-run summaries are
+// skipped but funded-wallet notifications and the daily stats command still send.
+func sendSummaryEnabled() bool {
+	value := os.Getenv("SEND_WALLET_CNT")
+	return value == "" || strings.EqualFold(value, "true")
 }
 
 func sendSummary(botToken, chatID, message string) {
