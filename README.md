@@ -83,7 +83,7 @@ If you can't install system-wide, add it to PATH in your cron job:
 
 ```bash
 # Example cron job with PATH to gaiad and an explicit batch size
-5 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin ./lucky-cosmos-checker -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
+5 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin SEND_WALLET_CNT=false ./lucky-cosmos-checker -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
 ```
 
 **Note**: Cron jobs have minimal PATH. If `gaiad` is not in `/usr/local/bin`, you must add its location to PATH in the cron job (e.g., `PATH=$PATH:/home/swenro11/go/bin`).  
@@ -162,7 +162,7 @@ To run address migration periodically (e.g. every hour), add this to your cronta
 
 ```bash
 # 2250 addresses (~30 minutes, ~0.8 sec/wallet); starts 10 min before the checker
-5 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin ./lucky-cosmos-checker -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
+5 * * * * cd /mnt/usb/projects/lucky-cosmos/checker && PATH=$PATH:/home/swenro11/go/bin SEND_WALLET_CNT=false ./lucky-cosmos-checker -migrate-addresses --prod --limit=2250 >> migrate-addresses.log 2>&1
 ```
 
 #### Checking Pending Rows
